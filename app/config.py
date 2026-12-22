@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any
@@ -20,10 +20,29 @@ LOGGER_NAME = "precursor"
 
 VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 VALID_LOG_FORMATS = ("json", "text")
+VALID_STORAGE_MODES = ("disabled", "memory", "mongodb")
 
 
 class ConfigurationError(ValueError):
     """Raised when an environment variable holds an invalid value."""
+
+
+def _env_int(name: str, default: int, minimum: int) -> int:
+    raw = os.getenv(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be an integer, got {raw!r}") from exc
+    if value < minimum:
+        raise ConfigurationError(f"{name} must be >= {minimum}")
+    return value
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name, str(default)).strip().lower()
+    if raw not in ("true", "false", "1", "0"):
+        raise ConfigurationError(f"{name} must be true, false, 1 or 0")
+    return raw in ("true", "1")
 
 
 @dataclass(frozen=True)
@@ -32,6 +51,27 @@ class Settings:
     log_format: str = "json"
     # How far in the future (seconds) an event timestamp may be, to tolerate clock skew.
     max_future_skew_seconds: int = 300
+    storage_mode: str = "disabled"
+    # repr=False: the URI may hold credentials and must never reach logs.
+    mongodb_uri: str | None = field(default=None, repr=False)
+    mongodb_database: str = "precursor"
+    mongodb_timeout_ms: int = 1000
+    retention_days: int = 30
+    max_aggregation_pairs: int = 1000
+    require_registration: bool = False
+    registered_applications: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.storage_mode not in VALID_STORAGE_MODES:
+            raise ConfigurationError(
+                f"PRECURSOR_STORAGE_MODE must be one of {VALID_STORAGE_MODES}"
+            )
+        if self.storage_mode == "mongodb" and not self.mongodb_uri:
+            raise ConfigurationError("PRECURSOR_MONGODB_URI is required in mongodb mode")
+        if self.require_registration and not self.registered_applications:
+            raise ConfigurationError(
+                "PRECURSOR_REGISTERED_APPLICATIONS is required when registration is enforced"
+            )
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -59,7 +99,25 @@ class Settings:
         if skew < 0:
             raise ConfigurationError("PRECURSOR_MAX_FUTURE_SKEW_SECONDS must be >= 0")
 
-        return cls(log_level=log_level, log_format=log_format, max_future_skew_seconds=skew)
+        apps = os.getenv("PRECURSOR_REGISTERED_APPLICATIONS", "")
+        return cls(
+            log_level=log_level,
+            log_format=log_format,
+            max_future_skew_seconds=skew,
+            storage_mode=os.getenv("PRECURSOR_STORAGE_MODE", cls.storage_mode).strip().lower(),
+            mongodb_uri=os.getenv("PRECURSOR_MONGODB_URI", "").strip() or None,
+            mongodb_database=os.getenv("PRECURSOR_MONGODB_DATABASE", "").strip()
+            or cls.mongodb_database,
+            mongodb_timeout_ms=_env_int(
+                "PRECURSOR_MONGODB_TIMEOUT_MS", cls.mongodb_timeout_ms, 1
+            ),
+            retention_days=_env_int("PRECURSOR_RETENTION_DAYS", cls.retention_days, 1),
+            max_aggregation_pairs=_env_int(
+                "PRECURSOR_MAX_AGGREGATION_PAIRS", cls.max_aggregation_pairs, 1
+            ),
+            require_registration=_env_bool("PRECURSOR_REQUIRE_REGISTRATION", False),
+            registered_applications=frozenset(a.strip() for a in apps.split(",") if a.strip()),
+        )
 
 
 @lru_cache
