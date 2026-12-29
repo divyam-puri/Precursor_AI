@@ -54,3 +54,34 @@ def test_invalid_values_fail_fast(monkeypatch, name, value):
 def test_uri_is_hidden_from_repr():
     settings = Settings(storage_mode="mongodb", mongodb_uri="mongodb://user:s3cret@host")
     assert "s3cret" not in repr(settings)
+
+
+def test_ingestion_defaults():
+    settings = Settings.from_env()
+    assert settings.queue_capacity == 1000
+    assert settings.drain_timeout_seconds == 5
+    assert settings.memory_max_records == 10_000
+
+
+def test_ingestion_values_are_read(monkeypatch):
+    monkeypatch.setenv("PRECURSOR_QUEUE_CAPACITY", "10")
+    monkeypatch.setenv("PRECURSOR_DRAIN_TIMEOUT_SECONDS", "2")
+    monkeypatch.setenv("PRECURSOR_MEMORY_MAX_RECORDS", "20")
+    settings = Settings.from_env()
+    assert settings.queue_capacity == 10
+    assert settings.drain_timeout_seconds == 2
+    assert settings.memory_max_records == 20
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "PRECURSOR_QUEUE_CAPACITY",
+        "PRECURSOR_DRAIN_TIMEOUT_SECONDS",
+        "PRECURSOR_MEMORY_MAX_RECORDS",
+    ],
+)
+def test_ingestion_bounds_must_be_positive(monkeypatch, name):
+    monkeypatch.setenv(name, "0")
+    with pytest.raises(ConfigurationError):
+        Settings.from_env()

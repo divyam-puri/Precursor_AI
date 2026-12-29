@@ -58,6 +58,10 @@ class Settings:
     mongodb_timeout_ms: int = 1000
     retention_days: int = 30
     max_aggregation_pairs: int = 1000
+    # Stage 2 ingestion pipeline bounds.
+    queue_capacity: int = 1000
+    drain_timeout_seconds: int = 5
+    memory_max_records: int = 10_000
     require_registration: bool = False
     registered_applications: frozenset[str] = frozenset()
 
@@ -114,6 +118,13 @@ class Settings:
             retention_days=_env_int("PRECURSOR_RETENTION_DAYS", cls.retention_days, 1),
             max_aggregation_pairs=_env_int(
                 "PRECURSOR_MAX_AGGREGATION_PAIRS", cls.max_aggregation_pairs, 1
+            ),
+            queue_capacity=_env_int("PRECURSOR_QUEUE_CAPACITY", cls.queue_capacity, 1),
+            drain_timeout_seconds=_env_int(
+                "PRECURSOR_DRAIN_TIMEOUT_SECONDS", cls.drain_timeout_seconds, 1
+            ),
+            memory_max_records=_env_int(
+                "PRECURSOR_MEMORY_MAX_RECORDS", cls.memory_max_records, 1
             ),
             require_registration=_env_bool("PRECURSOR_REQUIRE_REGISTRATION", False),
             registered_applications=frozenset(a.strip() for a in apps.split(",") if a.strip()),

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -17,7 +19,9 @@ from app.config import (
     get_settings,
     log_event,
 )
+from app.database.connection import create_storage
 from app.schemas.telemetry import TelemetryAccepted, TelemetryEvent, TelemetrySummary
+from app.services.ingestion import IngestionService
 
 logger = logging.getLogger(f"{LOGGER_NAME}.telemetry")
 
@@ -40,7 +44,6 @@ async def ingest_telemetry(
         "telemetry_accepted",
         application_id=event.application_id,
         environment=event.environment,
-        route=event.route,
         method=event.method,
         status_code=event.status_code,
         duration_ms=event.duration_ms,
@@ -94,7 +97,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings)
 
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Stage 2: the pipeline runs, but no route submits to it yet (Stage 3).
+        ingestion = IngestionService(
+            create_storage(settings),
+            queue_capacity=settings.queue_capacity,
+            drain_timeout_seconds=settings.drain_timeout_seconds,
+        )
+        await ingestion.start()
+        app.state.ingestion = ingestion
+        try:
+            yield
+        finally:
+            await ingestion.stop()
+
     app = FastAPI(
+        lifespan=lifespan,
         title="PRECURSOR AI",
         version=APP_VERSION,
         description="Predictive cloud reliability platform - telemetry ingestion.",
@@ -109,7 +128,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "app_started",
         service=APP_NAME,
         version=APP_VERSION,
-        storage="in-memory (resets on restart)",
+        storage_mode=settings.storage_mode,  # the mode name only, never the URI
+        metrics="in-memory (resets on restart)",
     )
     return app
 
