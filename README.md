@@ -9,9 +9,9 @@ The first pilot application is the Lignin Research Portal (React / FastAPI / Mon
 - Aggregate metrics summary: `GET /api/v1/telemetry/summary`
 - Structured JSON logging, input validation, error handling, tests
 - Per application/environment aggregation service (not yet wired into the API)
-- Background ingestion pipeline with `disabled`, `memory` and `mongodb` storage (**not yet fed by the API**)
+- Background ingestion pipeline with `disabled`, `memory` and `mongodb` storage, fed by the API
 
-Not implemented yet (deliberately): submitting API events to storage, ML prediction, RAG, agents,
+Not implemented yet (deliberately): ML prediction, RAG, agents,
 `database_monitor.py`, `middleware.py`, `risk_engine/baseline.py` (these files are still empty placeholders).
 
 ## Important: data is in-memory
@@ -26,7 +26,7 @@ and with multiple workers/processes each process has its own independent counter
 - Unknown fields are rejected, so request bodies, headers, passwords, tokens or personal data cannot be submitted.
 - `route` must be a path or route template with **no query string or fragment** (`/api/samples/{sample_id}`, not `/api/samples/42?token=...`).
   Clients should send route templates rather than raw paths, so identifiers (e.g. emails in URLs) never reach PRECURSOR.
-- The API currently keeps aggregate counters only. The storage pipeline persists individual events with these fields only: application_id, environment, timestamp, method, status_code, duration_ms, receive_time. Routes are never persisted or logged for accepted events.
+- The summary endpoint uses aggregate counters only. The storage pipeline persists individual events with these fields only: application_id, environment, timestamp, method, status_code, duration_ms, receive_time. Routes are never persisted or logged for accepted events.
 - Validation errors never echo submitted values, and logs never contain submitted values from rejected requests.
 
 ## Telemetry event
@@ -53,14 +53,18 @@ and with multiple workers/processes each process has its own independent counter
 | duration_ms | finite number, 0 to 3,600,000 |
 | environment | 1-32 chars: lowercase letters, digits, `_`, `-` (input is lower-cased) |
 
-Responses: `202 {"status": "accepted"}`, `422` validation error (location/message/type only), `500` generic error.
+Responses: `202 {"status": "accepted"}`, `422` validation error (location/message/type only),
+`503 {"detail": "Telemetry ingestion unavailable"}` event not queued, `500` generic error.
 
 Errors are 4xx (client) and 5xx (server) responses; `error_rate = total_errors / total_requests`.
 
 ## Storage pipeline
 
-`POST /api/v1/telemetry` does **not** submit to this pipeline yet. Setting a storage mode starts it, but it receives no events.
-Once wired in, `202` will mean an event was accepted, **not** that it is durably stored.
+With storage enabled, `POST /api/v1/telemetry` queues each valid event and responds without waiting for the write.
+`202` means the event was accepted, **not** that it is durably stored. If it cannot be queued (queue full, or ingestion
+not running or not accepting), the response is `503`, the event is not counted, and it is lost unless the client retries.
+
+The summary counts accepted events, so it can differ from what is stored. In `disabled` mode events are only counted.
 
 | Mode | Behaviour |
 |---|---|

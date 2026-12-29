@@ -70,11 +70,17 @@ class IngestionService:
         self._worker = asyncio.create_task(self._run(), name="precursor-ingestion")
         self._accepting = True
 
+    @property
+    def enabled(self) -> bool:
+        """True when storage is configured, even if intake is closed."""
+        return self._storage is not None
+
     def submit(self, event: TelemetryEvent) -> bool:
         """Queue an event without waiting. True means queued, not stored."""
         if self._storage is None:
             return False
-        if not self._accepting or self._queue is None:
+        # A dead worker would never drain the queue, so it must not accept events.
+        if not self._accepting or self._queue is None or not self.running:
             self._count("dropped", "NotAccepting")
             return False
         try:

@@ -5,7 +5,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -28,15 +28,56 @@ logger = logging.getLogger(f"{LOGGER_NAME}.telemetry")
 router = APIRouter(prefix="/api/v1/telemetry", tags=["telemetry"])
 
 
+UNAVAILABLE_DETAIL = "Telemetry ingestion unavailable"
+
+UNAVAILABLE_RESPONSE = {
+    "description": (
+        "Storage is enabled but the event could not be queued (queue full, or ingestion "
+        "not running or not accepting events). The event was not accepted or counted."
+    ),
+    "content": {
+        "application/json": {
+            "schema": {
+                "type": "object",
+                "properties": {"detail": {"type": "string"}},
+                "required": ["detail"],
+            },
+            "example": {"detail": UNAVAILABLE_DETAIL},
+        }
+    },
+}
+
+
 def get_collector(request: Request) -> MetricsCollector:
     return request.app.state.collector
 
 
-@router.post("", response_model=TelemetryAccepted, status_code=202)
+def _accept_event(app: FastAPI, event: TelemetryEvent) -> bool:
+    """Queue the event if storage is enabled. False means it must be rejected."""
+    ingestion: IngestionService | None = app.state.ingestion
+    if ingestion is None:  # the lifespan has not run
+        return app.state.storage_mode == "disabled"
+    return not ingestion.enabled or ingestion.submit(event)
+
+
+@router.post(
+    "",
+    response_model=TelemetryAccepted,
+    status_code=202,
+    responses={503: UNAVAILABLE_RESPONSE},
+)
 async def ingest_telemetry(
     event: TelemetryEvent,
+    request: Request,
     collector: MetricsCollector = Depends(get_collector),
 ) -> TelemetryAccepted:
+    """Accept one telemetry event.
+
+    202 means the event was queued for storage, or only counted in memory when
+    storage is disabled. It does not mean the event has been durably stored.
+    """
+    if not _accept_event(request.app, event):
+        raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL)
     collector.record(event)
     log_event(
         logger,
@@ -99,7 +140,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # Stage 2: the pipeline runs, but no route submits to it yet (Stage 3).
         ingestion = IngestionService(
             create_storage(settings),
             queue_capacity=settings.queue_capacity,
@@ -119,6 +159,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="Predictive cloud reliability platform - telemetry ingestion.",
     )
     app.state.collector = MetricsCollector()
+    app.state.storage_mode = settings.storage_mode
+    app.state.ingestion = None  # created by the lifespan
     app.include_router(router)
     _register_exception_handlers(app)
 

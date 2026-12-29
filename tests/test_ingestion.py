@@ -178,13 +178,13 @@ def test_memory_records_contain_no_route():
     asyncio.run(scenario())
 
 
-def test_app_lifespan_runs_pipeline_but_post_does_not_submit(make_event):
+def test_app_lifespan_runs_pipeline_and_post_submits(make_event):
     app = create_app(Settings(storage_mode="memory"))
     with TestClient(app) as client:
         assert app.state.ingestion.running
         assert client.post("/api/v1/telemetry", json=make_event()).status_code == 202
     assert not app.state.ingestion.running
-    assert app.state.ingestion.counters == IngestionCounters()
+    assert app.state.ingestion.counters == IngestionCounters(stored=1)
 
 
 def test_app_default_is_disabled():
@@ -221,3 +221,17 @@ def test_startup_log_reports_storage_mode_without_uri(mode, capsys):
 
     assert f'"storage_mode": "{mode}"' in output
     assert "s3cret" not in output and "db.internal" not in output
+
+
+def test_dead_worker_is_not_accepting():
+    async def scenario():
+        service = IngestionService(FakeStorage())
+        await service.start()
+        assert service.enabled
+        service._worker.cancel()
+        await asyncio.gather(service._worker, return_exceptions=True)
+        assert service.submit(make_event()) is False
+        assert service.counters.dropped == 1
+        await service.stop()
+
+    asyncio.run(scenario())

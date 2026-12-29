@@ -1,9 +1,14 @@
+import asyncio
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
+import app.main
+from app.config import Settings
+from app.database.connection import MongoStorage, WriteOutcome, WriteResult
 from app.main import create_app
 
 URL = "/api/v1/telemetry"
@@ -165,3 +170,153 @@ def test_unexpected_errors_return_generic_500(make_event):
         assert response.status_code == 500
         assert response.json() == {"detail": "Internal server error"}
         assert "boom-internal-detail" not in response.text
+
+
+# --- ingestion integration ---------------------------------------------------- #
+PERSISTED_FIELDS = {
+    "application_id", "environment", "timestamp", "method",
+    "status_code", "duration_ms", "receive_time",
+}
+ACCEPTED = {"status": "accepted"}
+UNAVAILABLE = {"detail": "Telemetry ingestion unavailable"}
+MONGO_URI = "mongodb://127.0.0.1:27017"
+
+
+class HeldStorage:
+    """Every write stays open until the test releases it."""
+
+    def __init__(self):
+        self.entered = threading.Event()
+        self.release = asyncio.Event()
+        self.completed = 0
+
+    async def start(self):
+        pass
+
+    async def wait_ready(self):
+        return True
+
+    async def write(self, record):
+        self.entered.set()
+        await self.release.wait()
+        self.completed += 1
+        return WriteResult(WriteOutcome.STORED)
+
+    async def close(self):
+        pass
+
+
+class FakeMongoClient:
+    def __init__(self):
+        self.documents = []
+
+    def __call__(self, uri, **options):
+        return self
+
+    def __getitem__(self, name):
+        return self
+
+    async def create_index(self, key, **kwargs):
+        pass
+
+    async def insert_one(self, document):
+        self.documents.append(document)
+        return type("Result", (), {"acknowledged": True})()
+
+    async def close(self):
+        pass
+
+
+def total(client):
+    return client.get(SUMMARY_URL).json()["total_requests"]
+
+
+@pytest.mark.parametrize("lifespan", [False, True])
+def test_disabled_storage_accepts_with_and_without_lifespan(make_event, lifespan):
+    client = TestClient(create_app(Settings()))
+    if lifespan:
+        client.__enter__()
+    try:
+        response = client.post(URL, json=make_event())
+        assert (response.status_code, response.json()) == (202, ACCEPTED)
+        assert total(client) == 1
+    finally:
+        if lifespan:
+            client.__exit__(None, None, None)
+
+
+def test_memory_mode_queues_and_stores_the_event(make_event):
+    application = create_app(Settings(storage_mode="memory"))
+    with TestClient(application) as client:
+        response = client.post(URL, json=make_event())
+        assert (response.status_code, response.json()) == (202, ACCEPTED)
+        assert total(client) == 1
+    assert application.state.ingestion.counters.stored == 1
+
+
+def test_mongodb_mode_stores_only_allowed_fields(make_event, monkeypatch):
+    fake = FakeMongoClient()
+    monkeypatch.setattr(
+        app.main,
+        "create_storage",
+        lambda settings: MongoStorage(
+            MONGO_URI, "db", timeout_ms=100, retention_days=30, client_factory=fake
+        ),
+    )
+    settings = Settings(storage_mode="mongodb", mongodb_uri=MONGO_URI)
+    with TestClient(create_app(settings)) as client:
+        response = client.post(URL, json=make_event())
+        assert (response.status_code, response.json()) == (202, ACCEPTED)
+    assert [set(document) for document in fake.documents] == [PERSISTED_FIELDS]
+
+
+def test_post_does_not_wait_and_full_queue_returns_503(make_event, monkeypatch):
+    storage = HeldStorage()
+    monkeypatch.setattr(app.main, "create_storage", lambda settings: storage)
+    application = create_app(Settings(storage_mode="memory", queue_capacity=1))
+    with TestClient(application) as client:
+        try:
+            assert client.post(URL, json=make_event()).status_code == 202
+            assert storage.entered.wait(1)
+            assert storage.completed == 0  # 202 arrived with the write still open
+            assert client.post(URL, json=make_event()).status_code == 202  # queued
+
+            response = client.post(URL, json=make_event(status_code=500))
+            assert (response.status_code, response.json()) == (503, UNAVAILABLE)
+            summary = client.get(SUMMARY_URL).json()
+            assert summary["total_requests"] == 2
+            assert summary["requests_by_status_code"] == {"200": 2}
+        finally:
+            client.portal.call(storage.release.set)
+    assert application.state.ingestion.counters.dropped == 1
+
+
+def test_stopped_ingestion_returns_503_without_counting_or_logging(make_event):
+    application = create_app(Settings(storage_mode="memory"))
+    handler = _ListHandler()
+    with TestClient(application) as client:
+        client.portal.call(application.state.ingestion.stop)
+        logging.getLogger("precursor").addHandler(handler)
+        try:
+            response = client.post(URL, json=make_event())
+        finally:
+            logging.getLogger("precursor").removeHandler(handler)
+        assert (response.status_code, response.json()) == (503, UNAVAILABLE)
+        assert total(client) == 0
+    assert not any("telemetry_accepted" in line for line in handler.lines)
+
+
+@pytest.mark.parametrize("mode", ["memory", "mongodb"])
+def test_enabled_storage_without_lifespan_returns_503(make_event, mode):
+    uri = MONGO_URI if mode == "mongodb" else None
+    client = TestClient(create_app(Settings(storage_mode=mode, mongodb_uri=uri)))
+    response = client.post(URL, json=make_event())
+    assert (response.status_code, response.json()) == (503, UNAVAILABLE)
+    assert total(client) == 0
+
+
+def test_openapi_documents_503():
+    responses = create_app(Settings()).openapi()["paths"][URL]["post"]["responses"]
+    assert {"202", "422", "503"} <= set(responses)
+    assert responses["503"]["content"]["application/json"]["example"] == UNAVAILABLE
+    assert "not accepted" in responses["503"]["description"]
