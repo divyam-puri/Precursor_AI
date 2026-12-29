@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.collector.metrics import MetricsCollector
+from app.collector.windowed import WindowedMetricsCollector
 from app.config import (
     APP_NAME,
     APP_VERSION,
@@ -60,6 +61,37 @@ def _accept_event(app: FastAPI, event: TelemetryEvent) -> bool:
     return not ingestion.enabled or ingestion.submit(event)
 
 
+def _record_window(app: FastAPI, event: TelemetryEvent) -> None:
+    """Feed windowed analytics. Never raises into the request."""
+    try:
+        windowed: WindowedMetricsCollector = app.state.windowed
+        if not windowed.record(event):
+            dropped = windowed.dropped_events
+            if dropped == 1 or dropped % 1000 == 0:  # avoid one log line per event
+                log_event(logger, logging.WARNING, "window_capacity_reached", dropped_events=dropped)
+    except Exception as exc:
+        # Type only: an exception message could contain event data.
+        log_event(logger, logging.ERROR, "window_record_failed", error_type=type(exc).__name__)
+        _mark_window_loss(app, event)
+
+
+def _mark_window_loss(app: FastAPI, event: TelemetryEvent) -> None:
+    try:
+        app.state.windowed.mark_loss(event.application_id, event.environment)
+    except Exception as exc:
+        log_event(logger, logging.ERROR, "window_mark_loss_failed", error_type=type(exc).__name__)
+
+
+def _log_window_drops(app: FastAPI) -> None:
+    """Log the exact final drop count, which the throttled warnings can lag behind."""
+    try:
+        dropped = app.state.windowed.dropped_events
+        if dropped:
+            log_event(logger, logging.WARNING, "window_dropped_total", dropped_events=dropped)
+    except Exception as exc:
+        log_event(logger, logging.ERROR, "window_drop_report_failed", error_type=type(exc).__name__)
+
+
 @router.post(
     "",
     response_model=TelemetryAccepted,
@@ -77,8 +109,10 @@ async def ingest_telemetry(
     storage is disabled. It does not mean the event has been durably stored.
     """
     if not _accept_event(request.app, event):
+        _mark_window_loss(request.app, event)
         raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL)
     collector.record(event)
+    _record_window(request.app, event)
     log_event(
         logger,
         logging.INFO,
@@ -151,6 +185,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             await ingestion.stop()
+            _log_window_drops(app)
 
     app = FastAPI(
         lifespan=lifespan,
@@ -159,6 +194,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="Predictive cloud reliability platform - telemetry ingestion.",
     )
     app.state.collector = MetricsCollector()
+    app.state.windowed = WindowedMetricsCollector(
+        bucket_seconds=settings.window_bucket_seconds,
+        bucket_count=settings.window_bucket_count,
+        max_pairs=settings.max_aggregation_pairs,
+    )
     app.state.storage_mode = settings.storage_mode
     app.state.ingestion = None  # created by the lifespan
     app.include_router(router)

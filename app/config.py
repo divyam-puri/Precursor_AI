@@ -64,8 +64,15 @@ class Settings:
     memory_max_records: int = 10_000
     require_registration: bool = False
     registered_applications: frozenset[str] = frozenset()
+    # Time-windowed metrics.
+    window_bucket_seconds: int = 60
+    window_bucket_count: int = 120
 
     def __post_init__(self) -> None:
+        if not 1 <= self.window_bucket_seconds <= 3600:
+            raise ConfigurationError("PRECURSOR_WINDOW_BUCKET_SECONDS must be 1 to 3600")
+        if not 1 <= self.window_bucket_count <= 1440:
+            raise ConfigurationError("PRECURSOR_WINDOW_BUCKET_COUNT must be 1 to 1440")
         if self.storage_mode not in VALID_STORAGE_MODES:
             raise ConfigurationError(
                 f"PRECURSOR_STORAGE_MODE must be one of {VALID_STORAGE_MODES}"
@@ -128,6 +135,12 @@ class Settings:
             ),
             require_registration=_env_bool("PRECURSOR_REQUIRE_REGISTRATION", False),
             registered_applications=frozenset(a.strip() for a in apps.split(",") if a.strip()),
+            window_bucket_seconds=_env_int(
+                "PRECURSOR_WINDOW_BUCKET_SECONDS", cls.window_bucket_seconds, 1
+            ),
+            window_bucket_count=_env_int(
+                "PRECURSOR_WINDOW_BUCKET_COUNT", cls.window_bucket_count, 1
+            ),
         )
 
 
