@@ -70,6 +70,38 @@ def test_default_policy_end_to_end(make_event):
     assert run(app).state is State.NORMAL
 
 
+def test_default_policy_normal_then_sustained_anomaly(make_event):
+    app, clock = start(DetectorPolicy())
+    client = TestClient(app)
+
+    # Establish sufficient normal history.
+    send(client, make_event, clock, 37, per_bucket=20)
+
+    result = run(app)
+    assert (result.state, result.reason_code) == (
+        State.NORMAL,
+        "all_signals_normal",
+    )
+
+    # First abnormal bucket: breach is not yet sustained.
+    send(client, make_event, clock, 1, per_bucket=20, status_code=500)
+    assert run(app).reason_code == "breach_pending"
+
+    # Second abnormal bucket: sustained anomaly.
+    send(client, make_event, clock, 1, per_bucket=20, status_code=500)
+
+    result = run(app)
+    assert (result.state, result.reason_code) == (
+        State.ANOMALY,
+        "sustained_anomaly",
+    )
+    assert [
+        (signal.signal.value, signal.rule_id)
+        for signal in result.signals
+        if signal.rule_id
+    ] == [("errors", "error_severe")]
+
+
 def test_not_tracked_and_short_history(make_event):
     app, clock = start()
     result = run(app)
