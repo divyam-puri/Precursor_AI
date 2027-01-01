@@ -95,7 +95,7 @@ class Settings:
     # Time-windowed metrics.
     window_bucket_seconds: int = 60
     window_bucket_count: int = 120
-    # Anomaly detection thresholds (the detector is not wired into the API).
+    # Anomaly detection thresholds (used by app.services.assessment; no API).
     detector: DetectorPolicy = field(default_factory=DetectorPolicy)
 
     def __post_init__(self) -> None:

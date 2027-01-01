@@ -199,6 +199,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         bucket_count=settings.window_bucket_count,
         max_pairs=settings.max_aggregation_pairs,
     )
+    app.state.detector_policy = settings.detector  # for app.services.assessment
     app.state.storage_mode = settings.storage_mode
     app.state.ingestion = None  # created by the lifespan
     app.include_router(router)

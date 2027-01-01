@@ -11,7 +11,7 @@ The first pilot application is the Lignin Research Portal (React / FastAPI / Mon
 - Per application/environment aggregation service (not yet wired into the API)
 - Background ingestion pipeline with `disabled`, `memory` and `mongodb` storage, fed by the API
 - Time-windowed metrics per application/environment, fed by the API
-- Baseline and anomaly detection as an in-process library (not wired into the API or any background task)
+- Baseline and anomaly detection, with an internal on-demand assessment service (no API or background task)
 
 Not implemented yet (deliberately): ML prediction, RAG, agents,
 `database_monitor.py`, `middleware.py` (these files are still empty placeholders), alerting and heartbeats.
@@ -139,7 +139,11 @@ not tracked. A snapshot always holds exactly `bucket_count` buckets.
 
 `app.risk_engine.detector.assess(application_id, environment, snapshot, policy)` judges the latest complete
 "target" buckets of one pair. It is deterministic and keeps no state. The policy is `Settings.detector`.
-**Nothing calls it yet:** there is no endpoint, scheduler or alert.
+
+Internal code can assess the collected telemetry of one pair with
+`app.services.assessment.assess_pair(collector, policy, application_id, environment)`. In a running app, the inputs
+are `app.state.windowed` and `app.state.detector_policy`. **Nothing in the running app calls it yet:** there is no
+endpoint, scheduler or alert.
 
 **All statistical thresholds are initial heuristics. They are not validated predictive models or statistical
 guarantees.** A result says what is unusual, not why, and predicts nothing.
