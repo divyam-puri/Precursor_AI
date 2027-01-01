@@ -85,3 +85,27 @@ def test_ingestion_bounds_must_be_positive(monkeypatch, name):
     monkeypatch.setenv(name, "0")
     with pytest.raises(ConfigurationError):
         Settings.from_env()
+
+
+def test_assessment_interval_is_disabled_by_default():
+    assert Settings().assessment_interval_seconds == 0
+    assert Settings.from_env().assessment_interval_seconds == 0
+
+
+@pytest.mark.parametrize("raw", ["0", "1", "60", "3600"])
+def test_assessment_interval_is_read(monkeypatch, raw):
+    monkeypatch.setenv("PRECURSOR_ASSESSMENT_INTERVAL_SECONDS", raw)
+    assert Settings.from_env().assessment_interval_seconds == int(raw)
+
+
+@pytest.mark.parametrize("raw", ["-1", "3601", "1.5", "60.0", "abc", ""])
+def test_invalid_assessment_interval(monkeypatch, raw):
+    monkeypatch.setenv("PRECURSOR_ASSESSMENT_INTERVAL_SECONDS", raw)
+    with pytest.raises(ConfigurationError, match="PRECURSOR_ASSESSMENT_INTERVAL_SECONDS"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize("value", [-1, 3601])
+def test_assessment_interval_is_bounded_when_built_directly(value):
+    with pytest.raises(ConfigurationError):
+        Settings(assessment_interval_seconds=value)

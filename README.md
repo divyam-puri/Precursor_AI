@@ -1,6 +1,6 @@
 # PRECURSOR AI
 
-Predictive cloud reliability platform. This repository currently contains telemetry ingestion, a storage foundation, windowed metrics and a statistical anomaly detector. It does **not** predict, diagnose or remediate anything.
+A cloud reliability platform in early development. This repository currently contains telemetry ingestion, a storage foundation, windowed metrics and a statistical anomaly detector. It does **not** forecast, diagnose or remediate anything, and it is **not production-ready**.
 The first pilot application is the Lignin Research Portal (React / FastAPI / MongoDB Atlas / PyTorch).
 
 ## Scope (v0.1)
@@ -11,7 +11,7 @@ The first pilot application is the Lignin Research Portal (React / FastAPI / Mon
 - Per application/environment aggregation service (not yet wired into the API)
 - Background ingestion pipeline with `disabled`, `memory` and `mongodb` storage, fed by the API
 - Time-windowed metrics per application/environment, fed by the API
-- Baseline and anomaly detection, with an internal on-demand assessment service (no API or background task)
+- Baseline and anomaly detection, with an internal assessment service and an optional periodic scheduler (off by default; no API)
 
 Not implemented yet (deliberately): ML prediction, RAG, agents,
 `database_monitor.py`, `middleware.py` (these files are still empty placeholders), alerting and heartbeats.
@@ -142,8 +142,47 @@ not tracked. A snapshot always holds exactly `bucket_count` buckets.
 
 Internal code can assess the collected telemetry of one pair with
 `app.services.assessment.assess_pair(collector, policy, application_id, environment)`. In a running app, the inputs
-are `app.state.windowed` and `app.state.detector_policy`. **Nothing in the running app calls it yet:** there is no
-endpoint, scheduler or alert.
+are `app.state.windowed` and `app.state.detector_policy`. The only caller in the running app is the optional periodic
+scheduler below; there is no endpoint or alert.
+
+### Periodic assessment
+
+`PRECURSOR_ASSESSMENT_INTERVAL_SECONDS` sets the wait between assessment cycles. It is an integer from `0` to `3600`;
+the default, `0`, disables the scheduler. Invalid values stop startup.
+
+To enable it, set a value from `1` to `3600` in `.env` (loaded with `--env-file .env`) or in the process environment,
+then restart:
+
+```bash
+PRECURSOR_ASSESSMENT_INTERVAL_SECONDS=60 uvicorn app.main:app
+```
+
+**Scheduling.** Each application process starts at most one scheduler task, with the application. Every cycle assesses
+all `(application_id, environment)` pairs the windowed collector is tracking when the cycle starts. The first cycle
+runs one interval after startup, and each later one an interval after the previous cycle ends, so cycles do not overlap.
+At shutdown the task is cancelled and an unfinished cycle is discarded.
+
+**Run a single worker.** With several workers or replicas, each process runs its own scheduler over only the telemetry
+it received, so baselines and verdicts are partial and can be wrong. This is not detected or enforced.
+
+**Results.** Only the latest completed cycle is held, in process memory; each completed cycle replaces the one before.
+A pair whose assessment raised has no result in that cycle. If the pairs cannot be listed, the held results are cleared.
+All results are lost on restart. There is **no public assessment API, no alerting and no persistent assessment
+storage** yet.
+
+**Logging.**
+
+| Event | Level | When |
+|---|---|---|
+| `assessment_scheduler_started` | `INFO` | The scheduler started |
+| `assessment_cycle` | `INFO` | A cycle completed, even with no pairs: `pairs`, count per `states`, `failures`, `duration_ms` |
+| `assessment_failed` | `ERROR` | Listing pairs or assessing one failed: `stage`, `error_type`, `total` |
+| `assessment_scheduler_start_failed` | `ERROR` | The scheduler could not start; the application runs without it |
+| `assessment_scheduler_not_running` | `ERROR` | The task had already ended when shutdown reached it |
+| `assessment_scheduler_stop_failed` | `ERROR` | Stopping the scheduler failed; shutdown continues |
+
+`assessment_failed` is logged on the first failure of each stage and error type, then every 100th. These events carry
+the exception type, not its message. `PRECURSOR_LOG_LEVEL` above `INFO` hides the two `INFO` events.
 
 **All statistical thresholds are initial heuristics. They are not validated predictive models or statistical
 guarantees.** A result says what is unusual, not why, and predicts nothing.
@@ -336,6 +375,7 @@ python -m pytest
 | `PRECURSOR_MAX_AGGREGATION_PAIRS` | `1000` | Pair limit for windowed metrics |
 | `PRECURSOR_REQUIRE_REGISTRATION` | `false` | Validated but not yet enforced by the API |
 | `PRECURSOR_REGISTERED_APPLICATIONS` | empty | Comma-separated IDs; required if registration is on |
+| `PRECURSOR_ASSESSMENT_INTERVAL_SECONDS` | `0` | Periodic assessment interval, 0-3600; 0 disables. Single worker only |
 
 Window and detection variables are listed under Time-windowed metrics and Anomaly detection.
 

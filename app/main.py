@@ -23,6 +23,7 @@ from app.config import (
 from app.database.connection import create_storage
 from app.schemas.telemetry import TelemetryAccepted, TelemetryEvent, TelemetrySummary
 from app.services.ingestion import IngestionService
+from app.services.scheduler import AssessmentScheduler
 
 logger = logging.getLogger(f"{LOGGER_NAME}.telemetry")
 
@@ -133,6 +134,48 @@ async def telemetry_summary(
     return collector.summary()
 
 
+def _start_scheduler(app: FastAPI, interval_seconds: int) -> AssessmentScheduler | None:
+    """Start periodic assessment. A failure is logged and never stops ingestion."""
+    app_logger = logging.getLogger(f"{LOGGER_NAME}.app")
+    try:
+        scheduler = AssessmentScheduler(
+            app.state.windowed, app.state.detector_policy, interval_seconds
+        )
+        scheduler.start()
+    except Exception as exc:
+        log_event(
+            app_logger,
+            logging.ERROR,
+            "assessment_scheduler_start_failed",
+            error_type=type(exc).__name__,
+        )
+        return None
+    log_event(
+        app_logger,
+        logging.INFO,
+        "assessment_scheduler_started",
+        interval_seconds=interval_seconds,
+        scope="this process only; run a single worker",
+    )
+    return scheduler
+
+
+async def _stop_scheduler(scheduler: AssessmentScheduler) -> None:
+    """Cancel and await the scheduler. A failure is logged so shutdown continues."""
+    app_logger = logging.getLogger(f"{LOGGER_NAME}.app")
+    try:
+        if not scheduler.running:  # the loop ended by itself; stop() discards why
+            log_event(app_logger, logging.ERROR, "assessment_scheduler_not_running")
+        await scheduler.stop()
+    except Exception as exc:
+        log_event(
+            app_logger,
+            logging.ERROR,
+            "assessment_scheduler_stop_failed",
+            error_type=type(exc).__name__,
+        )
+
+
 def _register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -181,11 +224,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         await ingestion.start()
         app.state.ingestion = ingestion
+        scheduler: AssessmentScheduler | None = None
         try:
+            if settings.assessment_interval_seconds:
+                scheduler = _start_scheduler(app, settings.assessment_interval_seconds)
+                app.state.assessment_scheduler = scheduler
             yield
         finally:
-            await ingestion.stop()
-            _log_window_drops(app)
+            try:
+                if scheduler is not None:
+                    await _stop_scheduler(scheduler)
+            finally:  # runs even if shutdown is cancelled while the scheduler stops
+                await ingestion.stop()
+                _log_window_drops(app)
 
     app = FastAPI(
         lifespan=lifespan,
@@ -202,6 +253,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.detector_policy = settings.detector  # for app.services.assessment
     app.state.storage_mode = settings.storage_mode
     app.state.ingestion = None  # created by the lifespan
+    app.state.assessment_scheduler = None  # created by the lifespan when enabled
     app.include_router(router)
     _register_exception_handlers(app)
 

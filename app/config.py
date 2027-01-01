@@ -97,12 +97,16 @@ class Settings:
     window_bucket_count: int = 120
     # Anomaly detection thresholds (used by app.services.assessment; no API).
     detector: DetectorPolicy = field(default_factory=DetectorPolicy)
+    # Periodic assessment; 0 disables it. Single worker only: each process sees its own telemetry.
+    assessment_interval_seconds: int = 0
 
     def __post_init__(self) -> None:
         if not 1 <= self.window_bucket_seconds <= 3600:
             raise ConfigurationError("PRECURSOR_WINDOW_BUCKET_SECONDS must be 1 to 3600")
         if not 1 <= self.window_bucket_count <= 1440:
             raise ConfigurationError("PRECURSOR_WINDOW_BUCKET_COUNT must be 1 to 1440")
+        if not 0 <= self.assessment_interval_seconds <= 3600:
+            raise ConfigurationError("PRECURSOR_ASSESSMENT_INTERVAL_SECONDS must be 0 to 3600")
         if self.storage_mode not in VALID_STORAGE_MODES:
             raise ConfigurationError(
                 f"PRECURSOR_STORAGE_MODE must be one of {VALID_STORAGE_MODES}"
@@ -172,6 +176,9 @@ class Settings:
                 "PRECURSOR_WINDOW_BUCKET_COUNT", cls.window_bucket_count, 1
             ),
             detector=_detector_from_env(),
+            assessment_interval_seconds=_env_int(
+                "PRECURSOR_ASSESSMENT_INTERVAL_SECONDS", cls.assessment_interval_seconds, 0
+            ),
         )
 
 
