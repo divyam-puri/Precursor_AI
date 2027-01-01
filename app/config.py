@@ -9,10 +9,12 @@ import json
 import logging
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any
+
+from app.risk_engine.detector import DetectorPolicy
 
 APP_NAME = "precursor-ai"
 APP_VERSION = "0.1.0"
@@ -45,6 +47,32 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw in ("true", "1")
 
 
+def _detector_from_env() -> DetectorPolicy:
+    """Build the detector policy from ``PRECURSOR_DETECT_<FIELD NAME>`` variables.
+
+    Unset variables keep the policy's own default. Whether the window is large
+    enough is not checked here: the detector reports that in its result, so a
+    small window never stops startup or ingestion.
+    """
+    values: dict[str, Any] = {}
+    for item in fields(DetectorPolicy):
+        name = f"PRECURSOR_DETECT_{item.name.upper()}"
+        raw = os.getenv(name)
+        if raw is None:
+            continue
+        kind = type(item.default)  # int or float
+        try:
+            values[item.name] = kind(raw)
+        except ValueError as exc:
+            expected = "an integer" if kind is int else "a number"
+            raise ConfigurationError(f"{name} must be {expected}, got {raw!r}") from exc
+    try:
+        return DetectorPolicy(**values)
+    except ValueError as exc:  # the message starts with the field name
+        field_name, _, problem = str(exc).partition(" ")
+        raise ConfigurationError(f"PRECURSOR_DETECT_{field_name.upper()} {problem}") from exc
+
+
 @dataclass(frozen=True)
 class Settings:
     log_level: str = "INFO"
@@ -67,6 +95,8 @@ class Settings:
     # Time-windowed metrics.
     window_bucket_seconds: int = 60
     window_bucket_count: int = 120
+    # Anomaly detection thresholds (the detector is not wired into the API).
+    detector: DetectorPolicy = field(default_factory=DetectorPolicy)
 
     def __post_init__(self) -> None:
         if not 1 <= self.window_bucket_seconds <= 3600:
@@ -141,6 +171,7 @@ class Settings:
             window_bucket_count=_env_int(
                 "PRECURSOR_WINDOW_BUCKET_COUNT", cls.window_bucket_count, 1
             ),
+            detector=_detector_from_env(),
         )
 
 

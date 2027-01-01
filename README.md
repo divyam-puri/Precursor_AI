@@ -1,6 +1,6 @@
 # PRECURSOR AI
 
-Predictive cloud reliability platform. This repository currently contains telemetry ingestion and a storage foundation. It does **not** yet predict, diagnose or remediate anything.
+Predictive cloud reliability platform. This repository currently contains telemetry ingestion, a storage foundation, windowed metrics and a statistical anomaly detector. It does **not** predict, diagnose or remediate anything.
 The first pilot application is the Lignin Research Portal (React / FastAPI / MongoDB Atlas / PyTorch).
 
 ## Scope (v0.1)
@@ -10,9 +10,11 @@ The first pilot application is the Lignin Research Portal (React / FastAPI / Mon
 - Structured JSON logging, input validation, error handling, tests
 - Per application/environment aggregation service (not yet wired into the API)
 - Background ingestion pipeline with `disabled`, `memory` and `mongodb` storage, fed by the API
+- Time-windowed metrics per application/environment, fed by the API
+- Baseline and anomaly detection as an in-process library (not wired into the API or any background task)
 
 Not implemented yet (deliberately): ML prediction, RAG, agents,
-`database_monitor.py`, `middleware.py`, `risk_engine/baseline.py` (these files are still empty placeholders).
+`database_monitor.py`, `middleware.py` (these files are still empty placeholders), alerting and heartbeats.
 
 ## Important: data is in-memory
 
@@ -118,6 +120,167 @@ PRECURSOR_TEST_MONGODB_URI=mongodb://127.0.0.1:27017 python -m pytest tests/test
 Only localhost URIs are accepted. Each test creates a random `precursor_test_<hex>` database and drops only that one.
 If a test run is killed, that database may remain.
 
+## Time-windowed metrics
+
+Accepted events are aggregated into fixed time buckets per `(application_id, environment)`, by server receive time.
+
+| Variable | Default | Range |
+|---|---|---|
+| `PRECURSOR_WINDOW_BUCKET_SECONDS` | `60` | 1-3600 |
+| `PRECURSOR_WINDOW_BUCKET_COUNT` | `120` | 1-1440 (including the open bucket) |
+| `PRECURSOR_MAX_AGGREGATION_PAIRS` | `1000` | 1 or more |
+
+Bucket status is `observed`, `no_events` (tracked, nothing recorded) or `unavailable` (not yet tracked, or known
+loss). **`no_events` does not mean the application was down.** A pair is removed once its newest data or loss marker
+leaves the window, between `bucket_count - 1` and `bucket_count` bucket lengths later. New pairs beyond the limit are
+not tracked. A snapshot always holds exactly `bucket_count` buckets.
+
+## Anomaly detection
+
+`app.risk_engine.detector.assess(application_id, environment, snapshot, policy)` judges the latest complete
+"target" buckets of one pair. It is deterministic and keeps no state. The policy is `Settings.detector`.
+**Nothing calls it yet:** there is no endpoint, scheduler or alert.
+
+**All statistical thresholds are initial heuristics. They are not validated predictive models or statistical
+guarantees.** A result says what is unusual, not why, and predicts nothing.
+
+### States and precedence
+
+The first matching row wins. Rows 1-5 produce no signal verdicts.
+
+| # | Condition | State | Reason code |
+|---|---|---|---|
+| 1 | No snapshot | `telemetry_unavailable` | `not_tracked` |
+| 2 | Window cannot hold the target buckets | `insufficient_data` | `window_capacity_too_small` |
+| 3 | Telemetry lost in any target | `telemetry_loss` | `telemetry_loss` |
+| 4 | Any target unavailable or not fully observed | `telemetry_unavailable` | `target_incomplete` |
+| 5 | All targets have no events | `no_traffic` | `no_events` |
+| 6 | Any signal has a sustained anomaly | `anomaly` | `sustained_anomaly` |
+| 7 | All three signals are normal | `normal` | `all_signals_normal` |
+| 8 | Anything else | `insufficient_data` | see below |
+
+For row 8 the code is the first that applies to any signal: `silent_target_bucket`, `window_capacity_too_small`,
+`insufficient_history`, `breach_pending`, otherwise `signals_not_evaluable`.
+
+`telemetry_unavailable` says nothing about whether the application is up. No snapshot can mean never seen, expired,
+service restarted, rejected at the pair limit or a wrong ID.
+
+### Signal reason codes
+
+Signals are `latency`, `errors` (5xx; 4xx is not judged) and `volume`.
+
+| State | Reason code | Meaning |
+|---|---|---|
+| `anomaly` | `latency_high` | Bucket mean latency is high in all targets |
+| `anomaly` | `error_severe` | Severe 5xx rule met in all targets |
+| `anomaly` | `error_relative` | 5xx rate breaches in all targets, not all of them severely |
+| `anomaly` | `volume_spike` / `volume_drop` | Same direction in all targets |
+| `normal` | `within_thresholds` | No target breached and the signal could be evaluated (see the drop exception below) |
+| `insufficient_data` | `silent_target_bucket` | Some targets have no events |
+| `insufficient_data` | `window_capacity_too_small` | The configured window can never hold a baseline |
+| `insufficient_data` | `insufficient_history` | Too few reference buckets qualify so far |
+| `insufficient_data` | `low_baseline_volume` | Reference median volume is below `MIN_REQUESTS` |
+| `insufficient_data` | `low_request_count` | A target has fewer than `MIN_REQUESTS` requests (latency, errors) |
+| `insufficient_data` | `breach_pending` | A breach is not sustained across all targets |
+
+A breach that is not sustained is never `normal`. `breach_pending=True` stays on the signal even when another code
+explains why there is no verdict.
+
+### Buckets and baseline
+
+With `C` buckets, `K` targets and `G` gap buckets: the last bucket is open and never judged, the `K` before it are
+targets, the `G` before those are skipped, and everything earlier is a reference candidate.
+
+A reference bucket qualifies only if it is fully observed, loss-free and has events. Latency and errors also need
+`MIN_REQUESTS` requests in the bucket. Each signal needs `MIN_HISTORY` qualifying buckets. The baseline is the median,
+with MAD (median absolute deviation) as spread.
+
+### Formulas
+
+`m` is the reference median, `K`-target rules must hold in **every** target.
+
+```
+latency  x = bucket mean ms,  s = max(1.4826 * MAD, 1)
+         (x - m) / s >  LATENCY_Z
+         and x - m   >= LATENCY_MIN_DELTA_MS
+         and x       >= LATENCY_MIN_RATIO * m
+
+errors   e = 5xx count, n = requests, p = e / n
+         severe:    e >= ERROR_SEVERE_MIN_COUNT and p >= ERROR_SEVERE_RATE
+         relative:  n >= MIN_REQUESTS and e >= ERROR_MIN_COUNT
+                    and p - p0 >= max(ERROR_MIN_DELTA, 3 * sqrt(p0 * (1 - p0) / n))
+                    where p0 = max(median of reference 5xx rates, 0.01)
+
+volume   r = requests in bucket,  s = max(1.4826 * MAD, sqrt(m)),  requires m >= MIN_REQUESTS
+         spike: (r - m) / s >  VOLUME_Z and r >= VOLUME_SPIKE_RATIO * m
+         drop:  (r - m) / s < -VOLUME_Z and r <= VOLUME_DROP_RATIO * m
+                and active_fraction >= MIN_ACTIVE_FRACTION
+```
+
+Z comparisons are strict; the others include the boundary (with a `1e-9` rounding tolerance).
+
+**Severe 5xx** needs no baseline, so it works during warm-up and when the window is too small for a baseline. It still
+needs complete, loss-free targets. Without a baseline, not meeting it gives `insufficient_data`, never `normal`.
+
+**Volume drops with intermittent traffic.** `active_fraction` is the share of fully observed, loss-free reference
+candidates that had events, ignoring a trailing silent run. Below `MIN_ACTIVE_FRACTION`, **volume drops are not
+evaluated**. The volume signal, and the overall result, can still be `normal`; **this is not evidence that traffic is
+healthy.** Both the volume signal reason and the overall reason say that drops were not evaluated.
+
+### Telemetry loss and silence
+
+Lost telemetry in a target withholds every verdict, including severe 5xx; partial counts are kept as evidence.
+Missing data is never read as zero traffic or normal behaviour. Lost buckets are left out of baselines.
+
+For `no_traffic`, `unexpected_silence` is `true` (at least `MIN_HISTORY` qualifying buckets, median of at least
+`MIN_REQUESTS`, and active fraction of at least `MIN_ACTIVE_FRACTION`), `false` (enough history, but not steady
+traffic) or `null` (not enough history). It is not an outage verdict: idle traffic, an outage and failed delivery look
+the same. Reliable outage detection needs an independent heartbeat.
+
+### Configuration
+
+Each variable is `PRECURSOR_DETECT_` plus the name below. Invalid values stop startup.
+
+| Name | Default | Valid values | Meaning |
+|---|---|---|---|
+| `TARGET_BUCKETS` | `2` | integer >= 1 | Complete buckets that must all breach |
+| `GAP_BUCKETS` | `5` | integer >= 0 | Buckets skipped between reference and targets |
+| `MIN_HISTORY` | `30` | integer >= 5 | Qualifying reference buckets needed |
+| `MIN_REQUESTS` | `20` | integer >= 1 | Per-bucket sample floor and volume median floor |
+| `LATENCY_Z` | `3.5` | > 0 | Latency robust z threshold |
+| `LATENCY_MIN_DELTA_MS` | `100` | >= 0 | Minimum latency increase |
+| `LATENCY_MIN_RATIO` | `1.5` | >= 1 | Minimum latency multiple |
+| `ERROR_MIN_COUNT` | `5` | integer >= 1 | Minimum 5xx count, relative rule |
+| `ERROR_MIN_DELTA` | `0.05` | (0, 1] | Minimum rate increase |
+| `ERROR_SEVERE_MIN_COUNT` | `5` | integer >= 1 | Minimum 5xx count, severe rule |
+| `ERROR_SEVERE_RATE` | `0.50` | (0, 1] | Severe 5xx rate |
+| `VOLUME_Z` | `4` | > 0 | Volume robust z threshold |
+| `VOLUME_SPIKE_RATIO` | `2` | > 1 | Spike multiple of the median |
+| `VOLUME_DROP_RATIO` | `0.5` | (0, 1) | Drop fraction of the median |
+| `MIN_ACTIVE_FRACTION` | `0.90` | (0, 1] | Steadiness needed for drops and unexpected silence |
+
+### Window capacity and warm-up
+
+Baselines need `bucket_count >= MIN_HISTORY + GAP_BUCKETS + TARGET_BUCKETS + 1` (38 by default). A smaller window
+never stops startup or ingestion: baseline signals report `window_capacity_too_small`, and severe 5xx still works if
+the window holds `TARGET_BUCKETS + 1` buckets. At exactly the minimum, every reference candidate must qualify.
+
+With defaults and 60-second buckets, steady traffic gets its first baseline-backed result about 37-38 minutes after
+the first event; 300-second buckets take about 3 hours. The severe rule can fire in the fourth bucket. Restart or pair
+expiry starts warm-up again.
+
+### Detection limitations
+
+- A long incident can become the baseline and then read as `normal`.
+- At most `bucket_count` buckets of history (2 hours by default); no daily or weekly seasonality.
+- Latency uses bucket means, not percentiles, and mixes all routes.
+- A single-bucket spike is reported only as `breach_pending`.
+- Applications below `MIN_REQUESTS` per bucket mostly get `insufficient_data`.
+- During long silence, `unexpected_silence` can turn `null` (after about 90 silent buckets with full default history),
+  then the pair expires. Neither means recovery.
+- Telemetry that never reaches the service is invisible and looks like no traffic.
+- Ingestion is unauthenticated, so false events can distort baselines.
+
 ## Setup
 
 Requires Python 3.10+.
@@ -166,14 +329,16 @@ python -m pytest
 | `PRECURSOR_QUEUE_CAPACITY` | `1000` | Maximum queued events |
 | `PRECURSOR_DRAIN_TIMEOUT_SECONDS` | `5` | Shutdown drain limit |
 | `PRECURSOR_MEMORY_MAX_RECORDS` | `10000` | Record limit in `memory` mode |
-| `PRECURSOR_MAX_AGGREGATION_PAIRS` | `1000` | Aggregation pair limit (service not yet wired in) |
+| `PRECURSOR_MAX_AGGREGATION_PAIRS` | `1000` | Pair limit for windowed metrics |
 | `PRECURSOR_REQUIRE_REGISTRATION` | `false` | Validated but not yet enforced by the API |
 | `PRECURSOR_REGISTERED_APPLICATIONS` | empty | Comma-separated IDs; required if registration is on |
+
+Window and detection variables are listed under Time-windowed metrics and Anomaly detection.
 
 Invalid values stop startup with a clear error.
 
 ## Known limitations
 
 - No authentication on the ingestion endpoint; deploy it on a private network or behind a gateway until auth is added.
-- Metrics are global: they are not yet split by `application_id`, `environment` or route.
+- The summary endpoint is global. Windowed metrics are split by application and environment (not route) and have no endpoint.
 - No request-size limit beyond what the server enforces; add one at the reverse proxy.
